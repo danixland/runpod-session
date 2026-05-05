@@ -1,0 +1,31 @@
+# runpod-session configuration — edit then re-run.
+
+RUNPOD_API_KEY=""
+
+# Network volume name as shown in RunPod dashboard
+NETWORK_VOLUME_NAME="your-storage"
+
+# where to search for models
+OLLAMA_MODELS_PATH="/workspace/models"
+
+# Must match the key in your opencode.json "provider" block
+OPENCODE_PROVIDER="runpod"
+
+# Model to activate by default (used when --model is not passed)
+DEFAULT_MODEL="qwen3-coder:latest"
+
+# All models that live on this pod — space-separated Ollama tags.
+# These get registered in opencode.json and are warmed up with --all-models.
+WARMUP_MODELS=""
+
+# Context size to pass to the model from the start
+WARMUP_NUM_CTX=32768
+
+# GPU selection
+DEFAULT_GPU_TYPE="RTX PRO 6000"        # e.g. "RTX PRO 6000" — empty = cheapest available
+MAX_PRICE_PER_HR=2.50                  # hard $/hr ceiling
+
+# Pod configuration
+CONTAINER_DISK_GB=15
+GPU_COUNT=1
+STARTUP_TIMEOUT=300        # seconds before giving up waiting for Ollama
