@@ -42,6 +42,10 @@ MAX_PRICE_PER_HR=2.50                      # Hard $/hr ceiling — will not exce
 CONTAINER_DISK_GB=15                       # Ephemeral container disk (not the network volume)
 GPU_COUNT=1
 STARTUP_TIMEOUT=240                        # Seconds to wait for Ollama before giving up
+
+# Optional: patch these files with the new Ollama host URL on each session start
+TRANSART_SCRIPT=""                         # Path to transart.py — patches OLLAMA_HOST = "..."
+PUBLISHER_CONFIG=""                        # Path to config.toml — patches ollama_host = "..."
 ```
 
 ### API Key
@@ -57,18 +61,21 @@ Create a **Restricted** key in RunPod Settings → API Keys with:
 1. Queries RunPod for any pod with "ollama" in its name
 2. If found **running** — checks if Ollama is actually reachable; waits if not
 3. If found **stopped** — asks: Restart / Delete and create new / Abort
-4. If **not found** (or `--new`) — queries available secure-cloud GPUs within
-   your price ceiling, shows the selection, asks for confirmation, then creates
+4. If **not found** (or `--new`) — queries all available secure-cloud GPUs within
+   your price ceiling, sorted by price with preferred GPU first; prompts
+   confirmation per GPU and tries the next on supply constraints; creates
    a new pod with the correct env vars (`OLLAMA_HOST`, `OLLAMA_MODELS`,
-   `OLLAMA_KEEP_ALIVE=1h`)
+   `OLLAMA_LOAD_TIMEOUT`, `OLLAMA_KEEP_ALIVE=1h`)
 5. Waits for Ollama's `/api/tags` to respond (polls every 5s)
 6. Patches `~/.config/opencode/opencode.jsonc`:
    - `provider.runpod.options.baseURL` → new proxy URL
    - `model` → `runpod/<DEFAULT_MODEL>`
    - `provider.runpod.models` → merges all `WARMUP_MODELS` in (preserves existing per-model config)
    - A `.bak` backup is written before any changes
-7. Sends a `POST /api/generate` with `"hi"` to load the model into VRAM
-8. Saves session state to `~/.config/runpod-session/state.json`
+7. Patches external tool configs if configured (`TRANSART_SCRIPT`, `PUBLISHER_CONFIG`) —
+   updates the Ollama host URL in each file via `sed`; `.bak` backup written before changes
+8. Sends a `POST /api/generate` with `"hi"` to load the model into VRAM
+9. Saves session state to `~/.config/runpod-session/state.json`
 
 ---
 
@@ -149,6 +156,15 @@ runpod-session --stop
 Asks for confirmation, then stops the pod. The network volume continues to
 accrue storage costs (~$0.002/hr) while stopped. Models and data are preserved.
 
+### Stop without confirmation (for scripts)
+
+```bash
+runpod-session --stop --yes
+```
+
+Skips the confirmation prompt. Use `-y` as shorthand. Designed for system
+scripts (e.g. a shutdown hook) where interactive input isn't available.
+
 ---
 
 ## Combining Flags
@@ -159,6 +175,9 @@ runpod-session --new --gpu-type "RTX PRO 6000" --all-models
 
 # New pod with higher price ceiling for a session needing a bigger GPU
 runpod-session --new --max-price 3.00 --model qwen3-coder:latest
+
+# Stop pod non-interactively from a shutdown script
+runpod-session --stop --yes
 ```
 
 ---
@@ -171,6 +190,8 @@ runpod-session --new --max-price 3.00 --model qwen3-coder:latest
 | `~/.config/runpod-session/state.json` | Last session state (pod ID, URL, model, timestamp) |
 | `~/.config/opencode/opencode.jsonc` | Patched on every session start |
 | `~/.config/opencode/opencode.jsonc.bak` | Backup written before each patch |
+| `$TRANSART_SCRIPT` | Patched if set — `OLLAMA_HOST` line updated |
+| `$PUBLISHER_CONFIG` | Patched if set — `ollama_host` line updated |
 
 ---
 

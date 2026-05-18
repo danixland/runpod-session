@@ -12,6 +12,7 @@
 #   --max-price PRICE    Max $/hr ceiling (default: MAX_PRICE_PER_HR in config)
 #   --new                Force creation of a new pod (skip restart logic)
 #   --stop               Stop the current running pod
+#   --yes                Skip confirmation prompts (for use in scripts)
 #   --status             Show current session state and reachability
 #   --help               Show this help
 #
@@ -40,6 +41,8 @@ GPU_COUNT=1
 POLL_INTERVAL=5
 STARTUP_TIMEOUT=240
 WARMUP_NUM_CTX=32768
+TRANSART_SCRIPT=""
+PUBLISHER_CONFIG=""
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
@@ -105,6 +108,7 @@ OPT_MAX_PRICE="${MAX_PRICE_PER_HR}"
 OPT_FORCE_NEW=0
 OPT_STOP=0
 OPT_STATUS=0
+OPT_YES=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -114,8 +118,9 @@ while [[ $# -gt 0 ]]; do
         --max-price)   OPT_MAX_PRICE="$2";  shift 2 ;;
         --new)         OPT_FORCE_NEW=1;     shift   ;;
         --stop)        OPT_STOP=1;          shift   ;;
+        --yes|-y)      OPT_YES=1;           shift   ;;
         --status)      OPT_STATUS=1;        shift   ;;
-        --help|-h)     sed -n '2,17p' "$0"; exit 0  ;;
+        --help|-h)     sed -n '2,18p' "$0"; exit 0  ;;
         *) die "Unknown option: $1  (use --help)" ;;
     esac
 done
@@ -252,15 +257,19 @@ cmd_stop() {
         [[ -z "$pod_json" ]] && die "No Ollama pod found in your account."
         pod_id=$(echo "$pod_json" | jq -r '.id')
     fi
-    echo -n "  Stop pod $pod_id? [y/N] "
-    read -r confirm
-    [[ "${confirm,,}" != "y" ]] && { log "Aborted."; exit 0; }
+    if [[ $OPT_YES -eq 0 ]]; then
+        echo -n "  Stop pod $pod_id? [y/N] "
+        read -r confirm
+        [[ "${confirm,,}" != "y" ]] && { log "Aborted."; exit 0; }
+    fi
     stop_pod "$pod_id"
     rm -f "$SESSION_STATE"
 }
 
 # ─── GPU selection ────────────────────────────────────────────────────────────
-find_available_gpu() {
+# Returns a JSON array of candidates sorted by price (preferred first if set).
+# Caller iterates and tries each until one succeeds.
+get_gpu_candidates() {
     local preferred="$1" max_price="$2"
     log "Querying available GPUs (secure cloud, max \$$max_price/hr) ..." >&2
 
@@ -284,18 +293,22 @@ find_available_gpu() {
     [[ -z "$candidates" || "$candidates" == "[]" ]] && \
         die "No GPUs on secure cloud within \$$max_price/hr. Try --max-price."
 
+    # Bubble preferred GPU to front so it's tried first
     if [[ -n "$preferred" ]]; then
-        local match
-        match=$(echo "$candidates" | jq -c \
+        local reordered
+        reordered=$(echo "$candidates" | jq -c \
             --arg p "$preferred" \
-            'first(.[] | select(.name | test($p; "i")))' 2>/dev/null || true)
-        if [[ -n "$match" && "$match" != "null" ]]; then
-            echo "$match"; return
+            '( [.[] | select(.name | test($p; "i"))] ) +
+             ( [.[] | select(.name | test($p; "i") | not)] )')
+        local pcount
+        pcount=$(echo "$reordered" | jq 'map(select(.name | test($p; "i"))) | length' --arg p "$preferred" 2>/dev/null || echo 0)
+        if [[ "$pcount" -eq 0 ]]; then
+            warn "Preferred GPU '$preferred' not in catalog within price limit. Will try all." >&2
         fi
-        warn "Preferred GPU '$preferred' unavailable. Falling back to cheapest." >&2
+        candidates="$reordered"
     fi
 
-    echo "$candidates" | jq -c 'first'
+    echo "$candidates"
 }
 
 # ─── Network volume ───────────────────────────────────────────────────────────
@@ -318,16 +331,59 @@ create_pod() {
     local gpu_id="$1" vol_id="$2"
     log "Creating pod ..."
 
-    local result pod_id
+    # Build env array — omit OLLAMA_MODELS entry if path is unset
+    local env_json
+    env_json='[{"key":"OLLAMA_HOST","value":"0.0.0.0"},{"key":"OLLAMA_LOAD_TIMEOUT","value":"10m"},{"key":"OLLAMA_KEEP_ALIVE","value":"1h"}]'
+    if [[ -n "${OLLAMA_MODELS_PATH:-}" ]]; then
+        env_json=$(echo "$env_json" | jq \
+            --arg v "$OLLAMA_MODELS_PATH" \
+            '. + [{"key":"OLLAMA_MODELS","value":$v}]')
+    fi
+
+    local payload
+    payload=$(jq -n \
+        --arg gpu_id    "$gpu_id" \
+        --arg vol_id    "$vol_id" \
+        --arg image     "$OLLAMA_IMAGE" \
+        --argjson gpu_count   "$GPU_COUNT" \
+        --argjson disk        "$CONTAINER_DISK_GB" \
+        --argjson env         "$env_json" \
+        '{query: "mutation($input: PodFindAndDeployOnDemandInput!) { podFindAndDeployOnDemand(input: $input) { id } }",
+          variables: { input: {
+            cloudType: "SECURE",
+            gpuCount: $gpu_count,
+            volumeInGb: 0,
+            containerDiskInGb: $disk,
+            minVcpuCount: 4,
+            minMemoryInGb: 15,
+            gpuTypeId: $gpu_id,
+            name: "ollama-session",
+            imageName: $image,
+            ports: "11434/http",
+            volumeMountPath: "/workspace",
+            networkVolumeId: $vol_id,
+            env: $env
+          }}}')
+
+    local result pod_id err_code
     result=$(curl -s --ipv4 \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer $RUNPOD_API_KEY" \
-        -d "{\"query\":\"mutation { podFindAndDeployOnDemand(input: { cloudType: SECURE, gpuCount: $GPU_COUNT, volumeInGb: 0, containerDiskInGb: $CONTAINER_DISK_GB, minVcpuCount: 4, minMemoryInGb: 15, gpuTypeId: \\\"$gpu_id\\\", name: \\\"ollama-session\\\", imageName: \\\"$OLLAMA_IMAGE\\\", ports: \\\"11434/http\\\", volumeMountPath: \\\"/workspace\\\", networkVolumeId: \\\"$vol_id\\\", env: [{key: \\\"OLLAMA_HOST\\\", value: \\\"0.0.0.0\\\"}, {key: \\\"OLLAMA_MODELS\\\", value: \\\"$OLLAMA_MODELS_PATH\\\"}, {key: \"OLLAMA_LOAD_TIMEOUT\", value: \"10m\"}, {key: \\\"OLLAMA_KEEP_ALIVE\\\", value: \\\"1h\\\"}] }) { id } }\"}" \
+        -d "$payload" \
         "$RUNPOD_API")
 
     pod_id=$(echo "$result" | jq -r '.data.podFindAndDeployOnDemand.id // empty')
-    [[ -z "$pod_id" ]] && die "Pod creation returned no ID. Response: $result"
-    echo "$pod_id"
+    if [[ -n "$pod_id" ]]; then
+        echo "$pod_id"
+        return 0
+    fi
+
+    err_code=$(echo "$result" | jq -r '.errors[0].extensions.code // empty')
+    if [[ "$err_code" == "SUPPLY_CONSTRAINT" ]]; then
+        warn "No supply for GPU $gpu_id — trying next candidate ..." >&2
+        return 1
+    fi
+    die "Pod creation failed. Response: $result"
 }
 
 # ─── Wait for Ollama ──────────────────────────────────────────────────────────
@@ -394,6 +450,36 @@ patch_opencode_config() {
     ok "opencode.json patched:"
     log "  provider.${OPENCODE_PROVIDER}.options.baseURL = $new_url"
     log "  model = ${OPENCODE_PROVIDER}/${DEFAULT_MODEL}"
+}
+
+# ─── Patch external tool configs ─────────────────────────────────────────────
+#
+# Updates the Ollama host URL in:
+#   transart.py        — replaces OLLAMA_HOST = "..." (bare URL, no /v1)
+#   config.toml        — replaces ollama_host = "..." (bare URL, no /v1)
+#
+patch_external_configs() {
+    local bare_url="$1"   # https://<pod-id>-11434.proxy.runpod.net  (no /v1)
+
+    if [[ -n "${TRANSART_SCRIPT:-}" ]]; then
+        if [[ ! -f "$TRANSART_SCRIPT" ]]; then
+            warn "TRANSART_SCRIPT not found: $TRANSART_SCRIPT — skipping"
+        else
+            cp "$TRANSART_SCRIPT" "${TRANSART_SCRIPT}.bak"
+            sed -i "s|^OLLAMA_HOST = \".*\"|OLLAMA_HOST = \"${bare_url}\"|" "$TRANSART_SCRIPT"
+            ok "transart.py patched: OLLAMA_HOST = $bare_url"
+        fi
+    fi
+
+    if [[ -n "${PUBLISHER_CONFIG:-}" ]]; then
+        if [[ ! -f "$PUBLISHER_CONFIG" ]]; then
+            warn "PUBLISHER_CONFIG not found: $PUBLISHER_CONFIG — skipping"
+        else
+            cp "$PUBLISHER_CONFIG" "${PUBLISHER_CONFIG}.bak"
+            sed -i "s|^ollama_host = \".*\"|ollama_host = \"${bare_url}\"|" "$PUBLISHER_CONFIG"
+            ok "my-publisher config patched: ollama_host = $bare_url"
+        fi
+    fi
 }
 
 # ─── Warm up one model ────────────────────────────────────────────────────────
@@ -484,24 +570,42 @@ main() {
 
     # ── 2. Create new pod if needed ───────────────────────────────────────────
     if [[ -z "$pod_id" ]]; then
-        local vol_id gpu_json gpu_id gpu_name gpu_vram gpu_price
+        local vol_id candidates gpu_json gpu_id gpu_name gpu_vram gpu_price
         vol_id=$(get_network_volume_id)
         ok "Volume: ${NETWORK_VOLUME_NAME} ($vol_id)"
 
-        gpu_json=$(find_available_gpu "$OPT_GPU_TYPE" "$OPT_MAX_PRICE")
-        gpu_id=$(echo "$gpu_json"    | jq -r '.id')
-        gpu_name=$(echo "$gpu_json"  | jq -r '.name')
-        gpu_vram=$(echo "$gpu_json"  | jq -r '.vram')
-        gpu_price=$(echo "$gpu_json" | jq -r '.price')
+        candidates=$(get_gpu_candidates "$OPT_GPU_TYPE" "$OPT_MAX_PRICE")
+        local count
+        count=$(echo "$candidates" | jq 'length')
+        [[ "$count" -eq 0 ]] && die "No GPU candidates found."
 
-        echo ""
-        echo -e "  Selected: ${BOLD}${gpu_name}${RESET}  ${gpu_vram}GB VRAM  \$${gpu_price}/hr"
-        echo -n "  Create pod? [Y/n] "
-        read -r confirm
-        [[ "${confirm,,}" == "n" ]] && { log "Aborted."; exit 0; }
+        log "${count} GPU options within budget. Will prompt for each."
 
-        pod_id=$(create_pod "$gpu_id" "$vol_id")
-        ok "Pod created: $pod_id"
+        local i=0
+        while [[ $i -lt $count ]]; do
+            gpu_json=$(echo "$candidates" | jq -c --argjson i "$i" '.[$i]')
+            gpu_id=$(echo "$gpu_json"    | jq -r '.id')
+            gpu_name=$(echo "$gpu_json"  | jq -r '.name')
+            gpu_vram=$(echo "$gpu_json"  | jq -r '.vram')
+            gpu_price=$(echo "$gpu_json" | jq -r '.price')
+
+            echo ""
+            echo -e "  ${BOLD}${gpu_name}${RESET}  ${gpu_vram}GB VRAM  \$${gpu_price}/hr"
+            echo -n "  Create pod with this GPU? [Y/n/a(bort)] "
+            read -r choice
+            case "${choice,,}" in
+                a) log "Aborted."; exit 0 ;;
+                n) (( i++ )) || true; continue ;;
+            esac
+
+            if pod_id=$(create_pod "$gpu_id" "$vol_id"); then
+                ok "Pod created: $pod_id  GPU: ${gpu_name}"
+                break
+            fi
+            (( i++ )) || true
+        done
+
+        [[ -z "$pod_id" ]] && die "All ${count} GPU candidates exhausted. Try --max-price or later."
     fi
 
     # ── 3. Wait for Ollama if needed ─────────────────────────────────────────
@@ -514,6 +618,10 @@ main() {
 
     # ── 5. Patch opencode.json ────────────────────────────────────────────────
     patch_opencode_config "$ollama_url"
+
+    # ── 5b. Patch external tool configs (transart, my-publisher) ─────────────
+    local bare_url="https://${pod_id}-11434.proxy.runpod.net"
+    patch_external_configs "$bare_url"
 
     # ── 6. Warmup ─────────────────────────────────────────────────────────────
     if [[ $OPT_ALL_MODELS -eq 1 ]]; then
