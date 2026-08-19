@@ -347,28 +347,35 @@ cmd_stop() {
 # Returns a JSON array of candidates sorted by price (preferred first if set).
 # Caller iterates and tries each until one succeeds.
 get_gpu_candidates() {
-    local preferred="$1" max_price="$2"
-    log "Querying available GPUs (secure cloud, max \$$max_price/hr) ..." >&2
+    local preferred="$1" max_price="$2" dc="$3"
+    log "Querying available GPUs (secure cloud, ${dc}, max \$$max_price/hr) ..." >&2
 
-    local result candidates
+    # secureCloud + dataCenterId must both go inside lowestPrice(input:), not just
+    # the gpuTypes filter: without them the price is the cheapest community-cloud
+    # offer in any region, which is both wrong and unbuyable here. A GPU with no
+    # secure capacity in $dc prices as null and drops out — that is the whole
+    # point, it would only fail later with SUPPLY_CONSTRAINT.
+    local query result candidates
+    query=$(jq -n --arg dc "$dc" \
+        '{query: "{ gpuTypes { id displayName memoryInGb lowestPrice(input: { gpuCount: 1, secureCloud: true, dataCenterId: \"" + $dc + "\" }) { uninterruptablePrice stockStatus } } }"}')
     result=$(curl -s --ipv4 \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer $RUNPOD_API_KEY" \
-        -d '{"query":"{ gpuTypes { id displayName memoryInGb secureCloud lowestPrice(input: { gpuCount: 1 }) { uninterruptablePrice } } }"}' \
+        -d "$query" \
         "$RUNPOD_API")
 
     candidates=$(echo "$result" | jq -c \
         --arg max "$max_price" \
         '[.data.gpuTypes[]
-          | select(.secureCloud == true)
           | select((.lowestPrice.uninterruptablePrice // 0) > 0)
           | select(.lowestPrice.uninterruptablePrice <= ($max | tonumber))
           | { id: .id, name: .displayName, vram: .memoryInGb,
-              price: .lowestPrice.uninterruptablePrice }
+              price: .lowestPrice.uninterruptablePrice,
+              stock: (.lowestPrice.stockStatus // "?") }
          ] | sort_by(.price)')
 
     [[ -z "$candidates" || "$candidates" == "[]" ]] && \
-        die "No GPUs on secure cloud within \$$max_price/hr. Try --max-price."
+        die "No GPUs on secure cloud in $dc within \$$max_price/hr. Try --max-price."
 
     # Bubble preferred GPU to front so it's tried first
     if [[ -n "$preferred" ]]; then
@@ -389,18 +396,20 @@ get_gpu_candidates() {
 }
 
 # ─── Network volume ───────────────────────────────────────────────────────────
+# Echoes "<id> <dataCenterId>" — the DC matters because a pod that mounts the
+# volume can only run in that DC, so GPU candidates must be filtered to it.
 get_network_volume_id() {
-    local result vol_id
+    local result vol_line
     result=$(curl -s --ipv4 \
         -H "Content-Type: application/json" \
         -H "Authorization: Bearer $RUNPOD_API_KEY" \
-        -d '{"query":"{ myself { networkVolumes { id name } } }"}' \
+        -d '{"query":"{ myself { networkVolumes { id name dataCenterId } } }"}' \
         "$RUNPOD_API")
-    vol_id=$(echo "$result" | jq -r \
+    vol_line=$(echo "$result" | jq -r \
         --arg n "$NETWORK_VOLUME_NAME" \
-        '.data.myself.networkVolumes[] | select(.name == $n) | .id')
-    [[ -z "$vol_id" ]] && die "Network volume '$NETWORK_VOLUME_NAME' not found."
-    echo "$vol_id"
+        '.data.myself.networkVolumes[] | select(.name == $n) | "\(.id) \(.dataCenterId)"')
+    [[ -z "$vol_line" ]] && die "Network volume '$NETWORK_VOLUME_NAME' not found."
+    echo "$vol_line"
 }
 
 # ─── Create pod ───────────────────────────────────────────────────────────────
@@ -508,9 +517,17 @@ point_proxy_at_pod() {
 
     # Verify end to end through the proxy. Unprivileged, so it stays here
     # rather than in the root helper.
-    local code
-    code=$(curl -s --ipv4 -o /dev/null -w '%{http_code}' --max-time 20 \
-        "${PROXY_URL}/v1/models" 2>/dev/null || echo 000)
+    #
+    # Retried, because `nginx -s reload` returns as soon as the master accepts
+    # the signal: old workers keep serving until they drain, so a verify fired
+    # immediately can still reach the *previous* upstream and get its 404.
+    local code attempt
+    for attempt in 1 2 3 4 5; do
+        code=$(curl -s --ipv4 -o /dev/null -w '%{http_code}' --max-time 20 \
+            "${PROXY_URL}/v1/models" 2>/dev/null || echo 000)
+        [[ "$code" == "200" ]] && break
+        sleep 2
+    done
     [[ "$code" == "200" ]] \
         || die "proxy reloaded but ${PROXY_URL}/v1/models returned HTTP $code — check /var/log/nginx/error.log"
 
@@ -674,11 +691,11 @@ main() {
 
     # ── 2. Create new pod if needed ───────────────────────────────────────────
     if [[ -z "$pod_id" ]]; then
-        local vol_id candidates gpu_json gpu_id gpu_name gpu_vram gpu_price
-        vol_id=$(get_network_volume_id)
-        ok "Volume: ${NETWORK_VOLUME_NAME} ($vol_id)"
+        local vol_id vol_dc candidates gpu_json gpu_id gpu_name gpu_vram gpu_price gpu_stock
+        read -r vol_id vol_dc <<< "$(get_network_volume_id)"
+        ok "Volume: ${NETWORK_VOLUME_NAME} ($vol_id) in ${vol_dc}"
 
-        candidates=$(get_gpu_candidates "$OPT_GPU_TYPE" "$OPT_MAX_PRICE")
+        candidates=$(get_gpu_candidates "$OPT_GPU_TYPE" "$OPT_MAX_PRICE" "$vol_dc")
         local count
         count=$(echo "$candidates" | jq 'length')
         [[ "$count" -eq 0 ]] && die "No GPU candidates found."
@@ -692,9 +709,10 @@ main() {
             gpu_name=$(echo "$gpu_json"  | jq -r '.name')
             gpu_vram=$(echo "$gpu_json"  | jq -r '.vram')
             gpu_price=$(echo "$gpu_json" | jq -r '.price')
+            gpu_stock=$(echo "$gpu_json" | jq -r '.stock')
 
             echo ""
-            echo -e "  ${BOLD}${gpu_name}${RESET}  ${gpu_vram}GB VRAM  \$${gpu_price}/hr"
+            echo -e "  ${BOLD}${gpu_name}${RESET}  ${gpu_vram}GB VRAM  \$${gpu_price}/hr  stock: ${gpu_stock}"
             echo -n "  Create pod with this GPU? [Y/n/a(bort)] "
             read -r choice
             case "${choice,,}" in
