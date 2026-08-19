@@ -8,9 +8,6 @@ NETWORK_VOLUME_NAME="your-storage"
 # where to search for models
 OLLAMA_MODELS_PATH="/workspace/models"
 
-# Must match the key in your opencode.json "provider" block
-OPENCODE_PROVIDER="runpod"
-
 # Model to activate by default (used when --model is not passed)
 DEFAULT_MODEL="qwen3-coder:latest"
 
@@ -29,3 +26,7 @@ MAX_PRICE_PER_HR=2.50                  # hard $/hr ceiling
 CONTAINER_DISK_GB=15
 GPU_COUNT=1
 STARTUP_TIMEOUT=300        # seconds before giving up waiting for Ollama
+
+# Local nginx proxy — the fixed address all clients point at.
+# Must match PORT in /etc/runpod.conf (see etc/ in this repo).
+PROXY_PORT=11434

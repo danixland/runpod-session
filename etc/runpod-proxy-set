@@ -1,0 +1,134 @@
+#!/bin/sh
+#
+# runpod-proxy-set <host:port>
+#
+# Point the local nginx proxy at a RunPod pod: rewrite UPSTREAM in
+# /etc/runpod.conf, re-render /etc/nginx/conf.d/runpod-proxy.conf from
+# /etc/runpod-proxy.template, validate it and reload nginx.
+#
+# Runs as root via a single NOPASSWD sudoers rule:
+#
+#     danix ALL=(root) NOPASSWD: /usr/local/sbin/runpod-proxy-set
+#
+# Because of that rule the argument is fully attacker-controlled from the
+# caller's point of view, and it gets interpolated into a config file that the
+# root nginx master parses. An unvalidated ';' or newline would inject
+# arbitrary nginx directives, which is a root escalation. So the argument is
+# validated strictly, before anything is written.
+#
+# It takes host:port and NOT a URL on purpose: URL parsing (stripping scheme,
+# path, query, defaulting the port) is done unprivileged by runpod-session, so
+# the code running as root stays down to validate, render, test, reload.
+
+set -e
+
+CONF=/etc/runpod.conf
+TPL=/etc/runpod-proxy.template
+OUT=/etc/nginx/conf.d/runpod-proxy.conf
+NGINX=/usr/sbin/nginx
+
+# Only RunPod pods are ever proxied. This suffix check collapses the injection
+# surface to nothing. Widen it (or empty it) if this is ever pointed elsewhere.
+ALLOWED_SUFFIX=".proxy.runpod.net"
+
+die() { echo "runpod-proxy-set: $*" >&2; exit 2; }
+
+[ "$(id -u)" = 0 ] || die "must run as root"
+[ $# -eq 1 ]       || die "usage: runpod-proxy-set <host:port>"
+
+upstream="$1"
+
+# ── Validate ─────────────────────────────────────────────────────────────────
+# Whitelist the character set first. This alone rejects ';', whitespace,
+# newlines, '{', '}', '$', '#', '/' and quotes, i.e. everything needed to break
+# out of the nginx directive we render into.
+case "$upstream" in
+    *[!a-zA-Z0-9.:-]*) die "illegal character in '$upstream'" ;;
+    -*)                die "must not start with '-'" ;;
+    *..*)              die "empty label in '$upstream'" ;;
+esac
+
+[ ${#upstream} -lt 253 ] || die "too long"
+
+# Exactly one colon, splitting a non-empty host from a non-empty port.
+host=${upstream%:*}
+port=${upstream##*:}
+[ "$host:$port" = "$upstream" ] || die "expected exactly one ':' in '$upstream'"
+[ -n "$host" ] || die "empty host"
+[ -n "$port" ] || die "empty port"
+
+case "$host" in
+    *.*) ;;
+    *)   die "host '$host' is not a fully qualified name" ;;
+esac
+case "$host" in
+    .*|*.) die "host '$host' has an empty label" ;;
+esac
+case "$host" in
+    *"$ALLOWED_SUFFIX") ;;
+    *) die "host '$host' does not end in $ALLOWED_SUFFIX" ;;
+esac
+
+case "$port" in
+    *[!0-9]*) die "port '$port' is not numeric" ;;
+esac
+[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "port '$port' out of range"
+
+# ── Preconditions ────────────────────────────────────────────────────────────
+[ -r "$CONF" ] || die "$CONF missing (see the setup steps in the README)"
+[ -r "$TPL" ]  || die "$TPL missing (see the setup steps in the README)"
+[ -x "$NGINX" ] || die "$NGINX not found"
+
+# ── Update the stored upstream ───────────────────────────────────────────────
+# Keep the old value so a failed "nginx -t" can restore it: otherwise the
+# config would claim an upstream that was never actually rendered or loaded.
+prev_upstream=$(sed -n 's|^UPSTREAM="\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$|\1|p' "$CONF" | tail -n1)
+sed -i "s|^UPSTREAM=.*|UPSTREAM=\"$upstream\"|" "$CONF"
+
+PORT=$(sed -n 's|^PORT="\{0,1\}\([0-9]\{1,\}\)"\{0,1\}[[:space:]]*$|\1|p' "$CONF" | tail -n1)
+[ -n "$PORT" ] || die "no usable PORT in $CONF"
+
+# ── Render atomically ────────────────────────────────────────────────────────
+# Into a temp file in the same directory, then mv, so nginx never reads a
+# half-written config. Keep the previous one to roll back to.
+tmp=$(mktemp "${OUT}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+chmod 644 "$tmp"
+
+sed -e "s|@UPSTREAM_HOST@|$host|g" \
+    -e "s|@UPSTREAM@|$upstream|g" \
+    -e "s|@PORT@|$PORT|g" \
+    "$TPL" > "$tmp"
+
+backup=
+if [ -f "$OUT" ]; then
+    backup="${OUT}.prev"
+    cp "$OUT" "$backup"
+fi
+mv "$tmp" "$OUT"
+trap - EXIT
+
+# ── Validate the rendered config, roll back if it is bad ─────────────────────
+if ! "$NGINX" -t 2>/dev/null; then
+    echo "runpod-proxy-set: nginx rejected the rendered config, rolling back" >&2
+    if [ -n "$backup" ]; then
+        mv "$backup" "$OUT"
+    else
+        rm -f "$OUT"
+    fi
+    if [ -n "$prev_upstream" ]; then
+        sed -i "s|^UPSTREAM=.*|UPSTREAM=\"$prev_upstream\"|" "$CONF"
+    fi
+    "$NGINX" -t >&2 || true
+    exit 3
+fi
+[ -n "$backup" ] && rm -f "$backup"
+
+# ── Reload or start ──────────────────────────────────────────────────────────
+if pgrep -x nginx >/dev/null 2>&1; then
+    "$NGINX" -s reload
+else
+    "$NGINX"
+fi
+
+echo "nginx: 127.0.0.1:$PORT -> $upstream"

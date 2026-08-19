@@ -4,9 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-Single-file Bash script (`runpod-session.sh`) that manages RunPod Ollama pod lifecycle for use with opencode. Handles pod create/restart/stop, waits for Ollama readiness, patches `opencode.jsonc` with the new proxy URL, and warms up models into VRAM.
+Bash script (`runpod-session.sh`) that manages RunPod Ollama pod lifecycle for use with opencode. Handles pod create/restart/stop, waits for Ollama readiness, repoints a local nginx proxy at the new pod, and warms up models into VRAM.
 
-Runtime deps: `curl`, `jq`
+Clients do not see the pod URL. They all point at `http://127.0.0.1:11434`, a local nginx reverse proxy; each run repoints that proxy at the current pod. RunPod's CDN routes by the `Host` header, so a raw L4 tunnel gets a 403 and the proxy must be HTTP-aware (it rewrites `Host` to the pod hostname).
+
+Runtime deps: `curl`, `jq`, `nginx`, and a one-time root setup (see README "Prerequisites").
 
 ## Running / Testing
 
@@ -19,7 +21,7 @@ shellcheck runpod-session.sh       # lint (install shellcheck if missing)
 ./runpod-session.sh --status       # read-only; safe to run anytime
 ```
 
-`--status` and `--stop` are the only subcommands that won't touch `opencode.jsonc` or create pods. `--yes` / `-y` skips confirmation prompts (used with `--stop` in non-interactive scripts).
+`--status` and `--stop` are the only subcommands that won't create pods, and the only ones that never invoke `sudo`. `--yes` / `-y` skips confirmation prompts (used with `--stop` in non-interactive scripts).
 
 ## Architecture
 
@@ -29,7 +31,8 @@ All logic lives in `runpod-session.sh`. Execution flow in `main()`:
 2. **Pod lifecycle** — `restart_pod` / `terminate_pod` / `create_pod`: all go through `gql()` which wraps every GraphQL call with auth and error handling.
 3. **GPU selection** — `get_gpu_candidates()`: queries all GPU types, filters to secure cloud + price ceiling, sorts by price, bubbles preferred GPU to front. Caller iterates and calls `create_pod` until one succeeds (SUPPLY_CONSTRAINT → try next).
 4. **Readiness poll** — `wait_for_pod()`: polls `/api/tags` every `POLL_INTERVAL` seconds up to `STARTUP_TIMEOUT`.
-5. **Config patching** — `patch_opencode_config()`: uses `jq *` (recursive merge) to update `baseURL` and `model` without clobbering existing per-model overrides. Writes `.bak` first. `patch_external_configs()` handles optional `TRANSART_SCRIPT` and `PUBLISHER_CONFIG` via `sed`.
+5. **Proxy repoint** — `point_proxy_at_pod()`: calls `sudo -n /usr/local/sbin/runpod-proxy-set <host:port>`, then verifies `GET $PROXY_URL/v1/models` returns 200. Called *after* `wait_for_pod`, never before.
+5b. **(no client patching)** — the script never edits `opencode.jsonc` or any other client config. All clients point at the fixed proxy address and are configured once by hand. An earlier version patched them per session; that is gone, along with a latent bug (`jq` cannot parse the `//` comments in a real `.jsonc`, so the merge silently no-opped).
 6. **Warmup** — `warmup_model()`: POST to `/api/generate` with `"hi"` to preload into VRAM.
 7. **State** — `save_state()` writes `~/.config/runpod-session/state.json`.
 
@@ -37,13 +40,16 @@ All logic lives in `runpod-session.sh`. Execution flow in `main()`:
 
 `~/.config/runpod-session/config` (sourced as shell). Auto-created on first run with instructions. The `config` file in this repo is a template/example.
 
-Key variables: `RUNPOD_API_KEY`, `NETWORK_VOLUME_NAME`, `DEFAULT_MODEL`, `WARMUP_MODELS` (space-separated), `DEFAULT_GPU_TYPE`, `MAX_PRICE_PER_HR`, `OLLAMA_MODELS_PATH`, `TRANSART_SCRIPT`, `PUBLISHER_CONFIG`.
+Key variables: `RUNPOD_API_KEY`, `NETWORK_VOLUME_NAME`, `DEFAULT_MODEL`, `WARMUP_MODELS` (space-separated), `DEFAULT_GPU_TYPE`, `MAX_PRICE_PER_HR`, `OLLAMA_MODELS_PATH`, `PROXY_PORT` (must match `PORT` in `/etc/runpod.conf`).
+
+Pods are created as `ollama-DDMMYYYY_HHMM`. Discovery matches any pod whose name contains "ollama" (case-insensitive), so keep that prefix on manually-created pods too.
 
 ## Files in This Repo
 
 - `runpod-session.sh` — main script
 - `config` — template config (copy to `~/.config/runpod-session/config`)
 - `runpod-session-completion.bash` — bash completion; source or install to `~/.local/share/bash-completion/completions/runpod-session`
+- `etc/` — reference copies of the deployed system files: `runpod-proxy-set` (root helper), `runpod-proxy.template` (nginx server block), `runpod.conf` (proxy state). Edit here, then redeploy with the commands in the README.
 
 ## Conventions
 
@@ -51,4 +57,8 @@ Key variables: `RUNPOD_API_KEY`, `NETWORK_VOLUME_NAME`, `DEFAULT_MODEL`, `WARMUP
 - `log`/`ok`/`warn`/`die` for all user-facing output (colored, to stderr except die which exits).
 - `--ipv4` on every `curl` call — required to avoid IPv6 failures on this network.
 - Pod URL pattern: `https://<pod-id>-11434.proxy.runpod.net`
-- opencode needs `/v1` suffix; transart/publisher need bare URL (no `/v1`).
+- The nginx template needs **both** `proxy_set_header Host` (CDN routes by it, else 403) and `proxy_ssl_server_name on` + `proxy_ssl_name` (CDN refuses a handshake with no SNI, else 502 with `SSL alert number 40`). Removing either breaks the proxy in a way that looks like a dead pod. `curl` always sends SNI so it cannot reproduce the second one.
+- `wait_for_pod()` and `warmup_model()` hit the **pod URL directly**, never the proxy. The proxy is only repointed after readiness, so polling through it would poll the previous, possibly dead, upstream. Do not "simplify" these onto `$PROXY_URL`.
+- The **only** privileged operation is `sudo -n /usr/local/sbin/runpod-proxy-set <host:port>`. Never add another `sudo` call. The helper takes `host:port` rather than a URL so that URL parsing stays unprivileged; it validates strictly because a NOPASSWD rule without validation is a NOPASSWD rule for arbitrary nginx config (the root nginx master parses what it renders).
+- opencode needs the `/v1` suffix; transart/publisher use the bare proxy URL. Both are fixed constants, set once by hand, never touched by the script.
+- `--status` reports on-disk models from `/api/tags` and VRAM-resident ones from `/api/ps`. Do not conflate them: `/api/tags` lists everything on the network volume whether loaded or not.

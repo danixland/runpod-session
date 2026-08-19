@@ -22,7 +22,6 @@
 set -euo pipefail
 
 # ─── Paths ────────────────────────────────────────────────────────────────────
-OPENCODE_CONFIG="$HOME/.config/opencode/opencode.jsonc"
 SESSION_CONFIG_DIR="$HOME/.config/runpod-session"
 SESSION_CONFIG="$SESSION_CONFIG_DIR/config"
 SESSION_STATE="$SESSION_CONFIG_DIR/state.json"
@@ -31,7 +30,6 @@ RUNPOD_API="https://api.runpod.io/graphql"
 # ─── Defaults (overridden by config file) ─────────────────────────────────────
 OLLAMA_IMAGE="ollama/ollama:latest"
 NETWORK_VOLUME_NAME="danixland-storage"
-OPENCODE_PROVIDER="runpod"
 DEFAULT_MODEL="qwen3-coder:latest"
 WARMUP_MODELS="qwen3-coder:latest translategemma:27b"
 MAX_PRICE_PER_HR=2.50
@@ -41,8 +39,11 @@ GPU_COUNT=1
 POLL_INTERVAL=5
 STARTUP_TIMEOUT=240
 WARMUP_NUM_CTX=32768
-TRANSART_SCRIPT=""
-PUBLISHER_CONFIG=""
+
+# Local nginx proxy (see etc/ in this repo). All clients point at this fixed
+# address; runpod-session repoints the proxy at the new pod on every run.
+# Must match PORT in /etc/runpod.conf.
+PROXY_PORT=11434
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
@@ -71,9 +72,6 @@ RUNPOD_API_KEY=""
 # Network volume name as shown in RunPod dashboard
 NETWORK_VOLUME_NAME="danixland-storage"
 
-# Must match the key in your opencode.json "provider" block
-OPENCODE_PROVIDER="runpod"
-
 # Model to activate by default (used when --model is not passed)
 DEFAULT_MODEL="qwen3-coder:latest"
 
@@ -90,6 +88,9 @@ CONTAINER_DISK_GB=15
 GPU_COUNT=1
 STARTUP_TIMEOUT=240        # seconds before giving up waiting for Ollama
 WARMUP_NUM_CTX=32768       # num_ctx used when warming up models into VRAM
+
+# Local nginx proxy — must match PORT in /etc/runpod.conf
+PROXY_PORT=11434
 CONF
     echo ""
     echo -e "${YELLOW}Edit ${BOLD}$SESSION_CONFIG${RESET}${YELLOW}, set RUNPOD_API_KEY, then re-run.${RESET}"
@@ -98,6 +99,11 @@ fi
 
 # shellcheck source=/dev/null
 source "$SESSION_CONFIG"
+
+# Derived, not configured: depends on PROXY_PORT from the config above.
+PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
+PROXY_HELPER="/usr/local/sbin/runpod-proxy-set"
+PROXY_CONF="/etc/runpod.conf"
 [[ -z "${RUNPOD_API_KEY:-}" ]] && die "RUNPOD_API_KEY not set in $SESSION_CONFIG"
 
 # ─── Argument parsing ─────────────────────────────────────────────────────────
@@ -156,6 +162,42 @@ find_ollama_pod() {
 }
 
 # ─── --status subcommand ──────────────────────────────────────────────────────
+# ─── Proxy status ─────────────────────────────────────────────────────────────
+#
+# Reports what the local nginx proxy currently points at, and whether that is
+# still the pod we just found. Read-only: never calls sudo.
+#
+show_proxy_status() {
+    local pod_id="$1"
+
+    if [[ ! -r "$PROXY_CONF" ]]; then
+        echo -e "  Proxy:    ${YELLOW}not installed${RESET} (no $PROXY_CONF)"
+        return 0
+    fi
+
+    # Parse rather than source: this is a root-owned file, and sourcing it
+    # would dump arbitrary assignments into this shell.
+    local upstream
+    upstream=$(grep '^UPSTREAM=' "$PROXY_CONF" | tail -n1 | cut -d'"' -f2)
+
+    local code
+    code=$(curl -s --ipv4 -o /dev/null -w '%{http_code}' --max-time 5 \
+        "${PROXY_URL}/v1/models" 2>/dev/null || echo 000)
+
+    if [[ "$code" == "200" ]]; then
+        echo -e "  Proxy:    ${GREEN}reachable${RESET}  ${PROXY_URL}"
+    else
+        echo -e "  Proxy:    ${YELLOW}not reachable${RESET}  ${PROXY_URL} (HTTP $code)"
+    fi
+
+    if [[ -n "$pod_id" && "$upstream" != "${pod_id}-11434."* ]]; then
+        echo -e "  Upstream: ${YELLOW}${upstream}${RESET}"
+        echo -e "            ${YELLOW}stale — run runpod-session to repoint at ${pod_id}${RESET}"
+    else
+        echo -e "  Upstream: ${upstream}"
+    fi
+}
+
 cmd_status() {
     echo ""
     echo -e "${BOLD}runpod-session status${RESET}"
@@ -202,18 +244,29 @@ cmd_status() {
         tags_response=$(curl -s --ipv4 --max-time 5 "${base}/api/tags" 2>/dev/null || true)
         if echo "$tags_response" | jq -e '.models' > /dev/null 2>&1; then
             echo -e "  Ollama:   ${GREEN}reachable${RESET}"
-            local models
-            models=$(echo "$tags_response" | jq -r '.models[].name' 2>/dev/null || true)
-            if [[ -n "$models" ]]; then
-                echo -e "  In VRAM:  $(echo "$models" | tr '\n' ' ')"
+
+            # /api/tags lists what is on the volume; /api/ps lists what is
+            # actually resident in VRAM. They are not the same thing.
+            local on_disk ps_response loaded
+            on_disk=$(echo "$tags_response" | jq -r '.models[].name' 2>/dev/null || true)
+            [[ -n "$on_disk" ]] && echo -e "  On disk:  $(echo "$on_disk" | tr '\n' ' ')"
+
+            ps_response=$(curl -s --ipv4 --max-time 5 "${base}/api/ps" 2>/dev/null || true)
+            loaded=$(echo "$ps_response" | jq -r '.models[]?.name' 2>/dev/null || true)
+            if [[ -n "$loaded" ]]; then
+                echo -e "  In VRAM:  ${GREEN}$(echo "$loaded" | tr '\n' ' ')${RESET}"
             else
                 echo -e "  In VRAM:  none (model will load on first request)"
             fi
         else
             echo -e "  Ollama:   ${YELLOW}not reachable${RESET}"
         fi
+
+        show_proxy_status "$pod_id"
     else
         echo -e "  ${YELLOW}No Ollama pod found in your account.${RESET}"
+        echo ""
+        show_proxy_status ""
     fi
 
     # ── Saved session state ───────────────────────────────────────────────────
@@ -348,6 +401,7 @@ create_pod() {
         --argjson gpu_count   "$GPU_COUNT" \
         --argjson disk        "$CONTAINER_DISK_GB" \
         --argjson env         "$env_json" \
+        --arg     pod_name    "ollama-$(date +%d%m%Y_%H%M)" \
         '{query: "mutation($input: PodFindAndDeployOnDemandInput!) { podFindAndDeployOnDemand(input: $input) { id } }",
           variables: { input: {
             cloudType: "SECURE",
@@ -357,7 +411,7 @@ create_pod() {
             minVcpuCount: 4,
             minMemoryInGb: 15,
             gpuTypeId: $gpu_id,
-            name: "ollama-session",
+            name: $pod_name,
             imageName: $image,
             ports: "11434/http",
             volumeMountPath: "/workspace",
@@ -406,80 +460,37 @@ wait_for_pod() {
     die "Timed out after ${STARTUP_TIMEOUT}s. Check the RunPod dashboard."
 }
 
-# ─── Patch opencode.json ──────────────────────────────────────────────────────
+# ─── Point the local proxy at the new pod ────────────────────────────────────
 #
-# What this changes in your opencode.json:
-#   .provider.runpod.options.baseURL     → https://<pod-id>-11434.proxy.runpod.net/v1
-#   .model                               → runpod/qwen3-coder:latest  (DEFAULT_MODEL)
-#   .provider.runpod.models              → merges all WARMUP_MODELS in (preserving
-#                                          any existing per-model config you have)
+# Clients never see the pod URL: they all talk to $PROXY_URL, a local nginx
+# that rewrites the Host header and forwards to the pod. RunPod's CDN routes
+# by Host, so a raw L4 tunnel gets a 403 and the proxy has to be HTTP-aware.
 #
-# Uses jq's `*` (recursive merge) so your existing model overrides are never clobbered.
-# A .bak backup is written before any changes.
+# Rendering the nginx config and reloading needs root, so that part lives in
+# $PROXY_HELPER, called through a single NOPASSWD sudoers rule. We pass it
+# host:port only; it validates strictly before touching anything.
 #
-patch_opencode_config() {
-    local new_url="$1"   # full URL including /v1
+point_proxy_at_pod() {
+    local pod_id="$1"
+    local upstream="${pod_id}-11434.proxy.runpod.net:443"
 
-    [[ ! -f "$OPENCODE_CONFIG" ]] && die "opencode config not found at $OPENCODE_CONFIG"
-    cp "$OPENCODE_CONFIG" "${OPENCODE_CONFIG}.bak"
+    log "Pointing local proxy at $upstream ..."
 
-    # Build a jq object for all warmup models: { "model:tag": {"tools":true}, ... }
-    # tools:true is a safe default — it won't override existing per-model settings
-    # because we merge with * where existing config wins on conflicts.
-    local models_patch="{}"
-    for m in $WARMUP_MODELS; do
-        models_patch=$(printf '%s' "$models_patch" \
-            | jq --arg m "$m" '. + {($m): {"tools": true}}')
-    done
+    # -n: fail loudly on a missing sudoers rule rather than hanging on a
+    # password prompt (this box has Defaults targetpw, so it would ask for
+    # root's password and block an otherwise unattended run).
+    sudo -n "$PROXY_HELPER" "$upstream" \
+        || die "proxy update failed — is $PROXY_HELPER installed and the NOPASSWD sudoers rule in place?"
 
-    local tmp
-    tmp=$(mktemp)
-    jq \
-        --arg provider  "$OPENCODE_PROVIDER" \
-        --arg url       "$new_url" \
-        --arg model     "${OPENCODE_PROVIDER}/${DEFAULT_MODEL}" \
-        --argjson patch "$models_patch" \
-        '
-        .provider[$provider].options.baseURL = $url
-        | .model = $model
-        | .provider[$provider].models = (
-            $patch * (.provider[$provider].models // {})
-          )
-        ' "$OPENCODE_CONFIG" > "$tmp" && mv "$tmp" "$OPENCODE_CONFIG"
+    # Verify end to end through the proxy. Unprivileged, so it stays here
+    # rather than in the root helper.
+    local code
+    code=$(curl -s --ipv4 -o /dev/null -w '%{http_code}' --max-time 20 \
+        "${PROXY_URL}/v1/models" 2>/dev/null || echo 000)
+    [[ "$code" == "200" ]] \
+        || die "proxy reloaded but ${PROXY_URL}/v1/models returned HTTP $code — check /var/log/nginx/error.log"
 
-    ok "opencode.json patched:"
-    log "  provider.${OPENCODE_PROVIDER}.options.baseURL = $new_url"
-    log "  model = ${OPENCODE_PROVIDER}/${DEFAULT_MODEL}"
-}
-
-# ─── Patch external tool configs ─────────────────────────────────────────────
-#
-# Updates the Ollama host URL in:
-#   transart.py        — replaces OLLAMA_HOST = "..." (bare URL, no /v1)
-#   config.toml        — replaces ollama_host = "..." (bare URL, no /v1)
-#
-patch_external_configs() {
-    local bare_url="$1"   # https://<pod-id>-11434.proxy.runpod.net  (no /v1)
-
-    if [[ -n "${TRANSART_SCRIPT:-}" ]]; then
-        if [[ ! -f "$TRANSART_SCRIPT" ]]; then
-            warn "TRANSART_SCRIPT not found: $TRANSART_SCRIPT — skipping"
-        else
-            cp "$TRANSART_SCRIPT" "${TRANSART_SCRIPT}.bak"
-            sed -i "s|^OLLAMA_HOST = \".*\"|OLLAMA_HOST = \"${bare_url}\"|" "$TRANSART_SCRIPT"
-            ok "transart.py patched: OLLAMA_HOST = $bare_url"
-        fi
-    fi
-
-    if [[ -n "${PUBLISHER_CONFIG:-}" ]]; then
-        if [[ ! -f "$PUBLISHER_CONFIG" ]]; then
-            warn "PUBLISHER_CONFIG not found: $PUBLISHER_CONFIG — skipping"
-        else
-            cp "$PUBLISHER_CONFIG" "${PUBLISHER_CONFIG}.bak"
-            sed -i "s|^ollama_host = \".*\"|ollama_host = \"${bare_url}\"|" "$PUBLISHER_CONFIG"
-            ok "my-publisher config patched: ollama_host = $bare_url"
-        fi
-    fi
+    ok "Proxy live: ${PROXY_URL} -> ${upstream}"
 }
 
 # ─── Warm up one model ────────────────────────────────────────────────────────
@@ -613,15 +624,12 @@ main() {
         wait_for_pod "$pod_id"
     fi
 
-    # ── 4. Final URL ──────────────────────────────────────────────────────────
-    local ollama_url="https://${pod_id}-11434.proxy.runpod.net/v1"
+    # ── 4. Point the local proxy at this pod ──────────────────────────────────
+    # After wait_for_pod on purpose: never repoint at a pod that isn't answering.
+    point_proxy_at_pod "$pod_id"
 
-    # ── 5. Patch opencode.json ────────────────────────────────────────────────
-    patch_opencode_config "$ollama_url"
-
-    # ── 5b. Patch external tool configs (transart, my-publisher) ─────────────
-    local bare_url="https://${pod_id}-11434.proxy.runpod.net"
-    patch_external_configs "$bare_url"
+    # Clients use the fixed proxy address, so this is the URL that matters now.
+    local ollama_url="${PROXY_URL}/v1"
 
     # ── 6. Warmup ─────────────────────────────────────────────────────────────
     if [[ $OPT_ALL_MODELS -eq 1 ]]; then
@@ -642,6 +650,7 @@ main() {
     echo -e "${BOLD}${GREEN}Ready.${RESET}"
     printf "  Pod:   %s\n" "$pod_id"
     printf "  URL:   %s\n" "$ollama_url"
+    printf "  Proxy: %s -> %s\n" "$PROXY_URL" "${pod_id}-11434.proxy.runpod.net:443"
     printf "  Run:   opencode\n"
     echo ""
 }

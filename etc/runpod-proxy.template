@@ -1,0 +1,45 @@
+# runpod-proxy.template — rendered to /etc/nginx/conf.d/runpod-proxy.conf
+# by /usr/local/sbin/runpod-proxy-set, which runpod-session calls on every
+# pod change. Do not edit the rendered file by hand, it is overwritten on
+# each repoint. Edit this template (deployed at /etc/runpod-proxy.template),
+# then run runpod-proxy-set to re-render.
+#
+# Placeholders:  @UPSTREAM@  (host:port)   @UPSTREAM_HOST@  (host only)   @PORT@  (local port)
+server {
+    listen 127.0.0.1:@PORT@;
+    server_name _;
+
+    # Long-running LLM streams (SSE / chunked) must not be buffered,
+    # or the first token would sit in nginx until the stream ends.
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+
+    # RunPod's CDN routes requests by the Host header — a raw TCP
+    # tunnel fails with 403 here. We must present the pod's hostname.
+    proxy_set_header Host @UPSTREAM_HOST@;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+    # Ollama generations can run for minutes.
+    proxy_connect_timeout 15s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    # The CDN fronts many pods behind shared IPs and refuses any TLS
+    # handshake that carries no SNI: without these two lines nginx gets
+    # "SSL alert number 40" (handshake_failure) and every request 502s.
+    # nginx does not send SNI on proxy_ssl connections by default.
+    proxy_ssl_server_name on;
+    proxy_ssl_name @UPSTREAM_HOST@;
+
+    # The pod endpoint sits behind a public CDN; nginx won't verify its
+    # upstream TLS by default. If you want verification:
+    # proxy_ssl_verify on;
+    # proxy_ssl_trusted_certificate /etc/ssl/certs/ca-bundle.crt;
+
+    location / {
+        proxy_pass https://@UPSTREAM@;
+    }
+}

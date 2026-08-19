@@ -2,10 +2,79 @@
 
 Manages RunPod Ollama pods for use with opencode. Handles the full session
 lifecycle: finding or creating a pod, waiting for Ollama to be ready,
-patching `opencode.jsonc` with the correct proxy URL, and warming up models
-into VRAM.
+repointing a local nginx proxy at it, and warming up models into VRAM.
 
-**Requires:** `curl`, `jq`
+Your clients never see the pod URL. They all point at a fixed
+`http://127.0.0.1:11434`, and each run repoints the proxy at the current pod,
+so a new pod means zero config edits anywhere.
+
+**Requires:** `curl`, `jq`, `nginx`, plus the one-time setup below.
+
+---
+
+## Why a proxy and not a tunnel
+
+RunPod's CDN routes traffic by the **`Host` header**. A raw L4 tunnel
+(socat/ncat) forwards whatever `Host:` the client sends (`127.0.0.1`), which
+the CDN answers with `403 Forbidden`. The proxy therefore has to be
+HTTP-aware and rewrite `Host` to the pod's hostname, which nginx does
+naturally. (Measured against a live pod: wrong `Host` gives 403, rewritten
+`Host` gives 404 for a stopped pod and 200 for a running one.)
+
+Two upstream TLS details are equally load-bearing, both in the template:
+
+- `proxy_ssl_server_name on;` plus `proxy_ssl_name <pod-host>;`. nginx sends
+  **no SNI** on `proxy_ssl` connections by default, and the CDN refuses any
+  handshake without it. Symptom is a 502 on every path, with
+  `SSL alert number 40` (handshake_failure) in `/var/log/nginx/error.log`.
+  Note that `curl` cannot reproduce this, it always sends SNI; use
+  `openssl s_client -connect <ip>:443` with no `-servername` to see it.
+- The pod host also publishes AAAA records. On a network without an IPv6
+  route nginx logs `Network is unreachable` for the v6 address. That alone
+  is survivable as long as a v4 address succeeds, which is why
+  `runpod-session` passes `--ipv4` to every `curl`.
+
+---
+
+## Prerequisites (one time)
+
+1. Install nginx (on Slackware, the SlackBuild from slackbuilds.org). Confirm
+   `/etc/nginx/nginx.conf` contains `include /etc/nginx/conf.d/*.conf;` inside
+   its `http {}` block, and that nginx was built `--with-http_ssl_module`.
+
+2. Deploy the proxy files from this repo:
+
+   ```sh
+   sudo install -m 644 etc/runpod.conf           /etc/runpod.conf
+   sudo install -m 644 etc/runpod-proxy.template /etc/runpod-proxy.template
+   sudo install -m 755 -o root -g root etc/runpod-proxy-set /usr/local/sbin/runpod-proxy-set
+   sudo chmod +x /etc/rc.d/rc.nginx    # so nginx starts at boot
+   ```
+
+3. Rendering the nginx config and reloading needs root, so add **one** narrow
+   sudoers rule with `visudo`:
+
+   ```
+   danix ALL=(root) NOPASSWD: /usr/local/sbin/runpod-proxy-set
+   ```
+
+   `NOPASSWD` is required, not a convenience: without it every pod spin-up
+   stops to prompt for a password and the script can't run unattended.
+
+   Do **not** instead make `/etc/nginx/conf.d/` group-writable. The nginx
+   master parses that config as root, so write access there is equivalent to
+   root (`user root;`, arbitrary `proxy_pass`), and reloading still requires
+   signalling a root-owned process. The helper takes only a `host:port` and
+   validates it strictly, which is what makes the NOPASSWD rule safe.
+
+4. Point your clients at the proxy, once:
+
+   - `~/.config/opencode/opencode.jsonc` → `http://127.0.0.1:11434/v1`
+   - `transart.py` → `OLLAMA_HOST = "http://127.0.0.1:11434"`
+   - publisher `config.toml` → `ollama_host = "http://127.0.0.1:11434"`
+
+   Port 11434 is Ollama's default, so anything that already defaults to
+   `localhost:11434` needs no change at all.
 
 ---
 
@@ -30,7 +99,6 @@ Location: `~/.config/runpod-session/config`
 RUNPOD_API_KEY=""                          # RunPod API key (Restricted, GraphQL Read/Write)
 
 NETWORK_VOLUME_NAME="danixland-storage"    # Network volume name as shown in RunPod dashboard
-OPENCODE_PROVIDER="runpod"                 # Must match the key in opencode.jsonc "provider" block
 OLLAMA_MODELS_PATH="/workspace/models"     # Path to models on the network volume
 
 DEFAULT_MODEL="qwen3-coder:latest"         # Model warmed up when --model is not passed
@@ -43,9 +111,7 @@ CONTAINER_DISK_GB=15                       # Ephemeral container disk (not the n
 GPU_COUNT=1
 STARTUP_TIMEOUT=240                        # Seconds to wait for Ollama before giving up
 
-# Optional: patch these files with the new Ollama host URL on each session start
-TRANSART_SCRIPT=""                         # Path to transart.py — patches OLLAMA_HOST = "..."
-PUBLISHER_CONFIG=""                        # Path to config.toml — patches ollama_host = "..."
+PROXY_PORT=11434                           # Local proxy port; must match PORT in /etc/runpod.conf
 ```
 
 ### API Key
@@ -67,15 +133,19 @@ Create a **Restricted** key in RunPod Settings → API Keys with:
    a new pod with the correct env vars (`OLLAMA_HOST`, `OLLAMA_MODELS`,
    `OLLAMA_LOAD_TIMEOUT`, `OLLAMA_KEEP_ALIVE=1h`)
 5. Waits for Ollama's `/api/tags` to respond (polls every 5s)
-6. Patches `~/.config/opencode/opencode.jsonc`:
-   - `provider.runpod.options.baseURL` → new proxy URL
-   - `model` → `runpod/<DEFAULT_MODEL>`
-   - `provider.runpod.models` → merges all `WARMUP_MODELS` in (preserves existing per-model config)
-   - A `.bak` backup is written before any changes
-7. Patches external tool configs if configured (`TRANSART_SCRIPT`, `PUBLISHER_CONFIG`) —
-   updates the Ollama host URL in each file via `sed`; `.bak` backup written before changes
-8. Sends a `POST /api/generate` with `"hi"` to load the model into VRAM
-9. Saves session state to `~/.config/runpod-session/state.json`
+6. Repoints the local proxy at the new pod via
+   `sudo -n /usr/local/sbin/runpod-proxy-set <pod-host>:443`, then verifies
+   `http://127.0.0.1:11434/v1/models` returns 200
+7. Sends a `POST /api/generate` with `"hi"` to load the model into VRAM
+8. Saves session state to `~/.config/runpod-session/state.json`
+
+It does **not** touch any client config. Because every client points at the
+fixed proxy address, there is nothing per-session to rewrite: you configure
+opencode (and anything else) once, by hand, and the script only moves the
+proxy underneath them.
+
+Readiness polling and warmup talk to the pod **directly**, not through the
+proxy, because the proxy is only repointed once the pod answers.
 
 ---
 
@@ -143,8 +213,11 @@ runpod-session --status
 Queries RunPod live and shows:
 - Pod ID, GPU, status
 - Current rate and cost for this session (calculated from uptime)
-- Ollama reachability
-- Which models are currently loaded in VRAM
+- Ollama reachability (probed directly, so it is independent of the proxy)
+- Which models are on the volume (`/api/tags`) and, separately, which are
+  actually resident in VRAM (`/api/ps`) — they are not the same thing
+- Proxy reachability, and what upstream it currently points at. If that
+  upstream isn't the pod above, it says `stale` and tells you to re-run.
 - Last session record (start time, model, URL)
 
 ### Stop the running pod
@@ -188,10 +261,11 @@ runpod-session --stop --yes
 |---|---|
 | `~/.config/runpod-session/config` | Configuration (API key, defaults) |
 | `~/.config/runpod-session/state.json` | Last session state (pod ID, URL, model, timestamp) |
-| `~/.config/opencode/opencode.jsonc` | Patched on every session start |
-| `~/.config/opencode/opencode.jsonc.bak` | Backup written before each patch |
-| `$TRANSART_SCRIPT` | Patched if set — `OLLAMA_HOST` line updated |
-| `$PUBLISHER_CONFIG` | Patched if set — `ollama_host` line updated |
+| `/etc/runpod.conf` | Proxy state: which pod nginx currently points at |
+| `/etc/runpod-proxy.template` | nginx server block, rendered on each repoint |
+| `/etc/nginx/conf.d/runpod-proxy.conf` | The rendered config (never edit by hand) |
+| `/usr/local/sbin/runpod-proxy-set` | Root helper that renders and reloads nginx |
+| `etc/` in this repo | Reference copies of the three deployed files above |
 
 ---
 
@@ -207,5 +281,7 @@ runpod-session --stop --yes
   they load from the volume into VRAM — the script waits up to 300s
 - The pod is matched by name containing "ollama" — don't rename it in the
   RunPod dashboard or the script won't find it
+- If a repoint fails, the helper rolls back both the rendered nginx config and
+  `UPSTREAM` in `/etc/runpod.conf`, so the two never disagree
 - `--stop` preserves the pod and volume (resumable later); terminating a pod
   via `D` in the restart prompt permanently deletes it but leaves the volume intact
