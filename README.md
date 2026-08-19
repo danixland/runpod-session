@@ -36,6 +36,36 @@ Two upstream TLS details are equally load-bearing, both in the template:
 
 ---
 
+## Why the GPU list is shorter than the dashboard
+
+A pod that mounts a network volume can only run in that volume's data center,
+so the only GPUs worth offering are the ones with **secure-cloud capacity in
+that one region**. `runpod-session` reads the volume's `dataCenterId` and asks
+for prices scoped to it, which is why it may list five GPUs where the web
+dashboard lists thirty.
+
+The dashboard is not filtered by network volume unless you set its "Network
+volume" selector. Set it and the two lists agree.
+
+The scoping has to go **inside** the `lowestPrice(input:)` argument:
+
+```graphql
+lowestPrice(input: { gpuCount: 1, secureCloud: true, dataCenterId: "EUR-IS-1" })
+```
+
+Filtering on the `gpuTypes.secureCloud` field instead is a trap. That field
+only means the type exists on secure cloud *somewhere*, so the price you get
+back is the cheapest **community-cloud** offer in **any** region: wrong number,
+and unbuyable here. An earlier version did exactly that and offered 24 GPUs at
+community prices, most of which could only ever fail with `SUPPLY_CONSTRAINT`
+after you had already answered a prompt for them.
+
+GPUs with no secure capacity in the volume's data center price as `null` and
+drop out of the list, which is the intended behaviour. The same query returns
+`stockStatus`, shown next to each candidate.
+
+---
+
 ## Prerequisites (one time)
 
 1. Install nginx (on Slackware, the SlackBuild from slackbuilds.org). Confirm
@@ -89,6 +119,15 @@ runpod-session   # creates ~/.config/runpod-session/config and exits
 
 Edit the config file and fill in at minimum `RUNPOD_API_KEY`, then re-run.
 
+### Bash completion (optional)
+
+```sh
+sudo cp runpod-session-completion.bash /etc/bash_completion.d/
+```
+
+This is a **copy**, not a symlink, so re-run that command after every edit to
+the file in this repo or your shell keeps completing against the old version.
+
 ---
 
 ## Config File
@@ -103,6 +142,7 @@ OLLAMA_MODELS_PATH="/workspace/models"     # Path to models on the network volum
 
 DEFAULT_MODEL="qwen3-coder:latest"         # Model warmed up when --model is not passed
 WARMUP_MODELS="qwen3-coder:latest translategemma:27b"  # All models on this pod (space-separated)
+WARMUP_NUM_CTX=32768                       # num_ctx sent with the warmup request
 
 DEFAULT_GPU_TYPE=""                        # Preferred GPU display name, empty = cheapest available
 MAX_PRICE_PER_HR=2.50                      # Hard $/hr ceiling — will not exceed this
@@ -127,15 +167,17 @@ Create a **Restricted** key in RunPod Settings → API Keys with:
 1. Queries RunPod for any pod with "ollama" in its name
 2. If found **running** — checks if Ollama is actually reachable; waits if not
 3. If found **stopped** — asks: Restart / Delete and create new / Abort
-4. If **not found** (or `--new`) — queries all available secure-cloud GPUs within
-   your price ceiling, sorted by price with preferred GPU first; prompts
-   confirmation per GPU and tries the next on supply constraints; creates
-   a new pod with the correct env vars (`OLLAMA_HOST`, `OLLAMA_MODELS`,
+4. If **not found** (or `--new`) — queries the secure-cloud GPUs available **in
+   the network volume's data center** within your price ceiling, sorted by
+   price with preferred GPU first; prompts confirmation per GPU (showing its
+   stock level) and tries the next on supply constraints; creates a new pod
+   with the correct env vars (`OLLAMA_HOST`, `OLLAMA_MODELS`,
    `OLLAMA_LOAD_TIMEOUT`, `OLLAMA_KEEP_ALIVE=1h`)
 5. Waits for Ollama's `/api/tags` to respond (polls every 5s)
 6. Repoints the local proxy at the new pod via
    `sudo -n /usr/local/sbin/runpod-proxy-set <pod-host>:443`, then verifies
-   `http://127.0.0.1:11434/v1/models` returns 200
+   `http://127.0.0.1:11434/v1/models` returns 200 (retried, since `nginx -s
+   reload` returns before the old workers have finished draining)
 7. Sends a `POST /api/generate` with `"hi"` to load the model into VRAM
 8. Saves session state to `~/.config/runpod-session/state.json`
 
@@ -192,8 +234,9 @@ runpod-session --gpu-type "RTX PRO 6000"
 runpod-session --gpu-type "A100"
 ```
 
-Partial match, case-insensitive. Falls back to cheapest available secure-cloud
-GPU if the preferred type is unavailable.
+Partial match, case-insensitive. Falls back to the cheapest available GPU if
+the preferred type is unavailable. Only GPUs with secure-cloud capacity in the
+network volume's data center are offered at all, see the section below.
 
 ### Set a different price ceiling for this session
 
@@ -282,6 +325,7 @@ runpod-session --stop --yes
 | `/etc/runpod-proxy.template` | nginx server block, rendered on each repoint |
 | `/etc/nginx/conf.d/runpod-proxy.conf` | The rendered config (never edit by hand) |
 | `/usr/local/sbin/runpod-proxy-set` | Root helper that renders and reloads nginx |
+| `/etc/bash_completion.d/runpod-session-completion.bash` | Bash completion (a copy, redeploy after edits) |
 | `etc/` in this repo | Reference copies of the three deployed files above |
 
 ---
@@ -306,3 +350,25 @@ runpod-session --stop --yes
 - If several pods match "ollama", `--status` lists them all and a session start
   says which one it picked (running pods are preferred). Delete the extras with
   `--terminate`
+
+---
+
+## License
+
+Copyright (C) 2026 Danilo M. <danix@danix.xyz>
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License **version 2** as published by the
+Free Software Foundation. See [LICENSE](LICENSE) for the full text.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+
+## Development Approach
+
+This project is developed using AI-assisted tools. Code is generated with the help of AI based on human-provided specifications, design decisions, and iterative feedback.
+
+All contributions are reviewed, tested, and curated by the maintainer before being included in the codebase. AI is used as a productivity and exploration tool, while human oversight remains central to all decisions.
+
+The goal is to combine the flexibility of AI-assisted development with standard open-source practices such as transparency, review, and accountability.

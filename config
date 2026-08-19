@@ -12,14 +12,15 @@ OLLAMA_MODELS_PATH="/workspace/models"
 DEFAULT_MODEL="qwen3-coder:latest"
 
 # All models that live on this pod — space-separated Ollama tags.
-# These get registered in opencode.json and are warmed up with --all-models.
+# Warmed up together with --all-models. No client config is touched.
 WARMUP_MODELS=""
 
 # Context size to pass to the model from the start
 WARMUP_NUM_CTX=32768
 
-# GPU selection
-DEFAULT_GPU_TYPE="RTX PRO 6000"        # e.g. "RTX PRO 6000" — empty = cheapest available
+# GPU selection. Only GPUs with secure-cloud capacity in the network volume's
+# data center are ever offered, so a preference outside that region is ignored.
+DEFAULT_GPU_TYPE=""                    # e.g. "RTX 4090" — empty = cheapest available
 MAX_PRICE_PER_HR=2.50                  # hard $/hr ceiling
 
 # Pod configuration
