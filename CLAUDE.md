@@ -48,7 +48,11 @@ Pods are created as `ollama-DDMMYYYY_HHMM`. Discovery matches any pod whose name
 
 - `runpod-session.sh` — main script
 - `config` — template config (copy to `~/.config/runpod-session/config`)
-- `runpod-session-completion.bash` — bash completion; source or install to `~/.local/share/bash-completion/completions/runpod-session`
+- `runpod-session-completion.bash` — bash completion. Deployed as a **copy** at `/etc/bash_completion.d/runpod-session-completion.bash`, deliberately not a symlink. So after every edit to the file in this repo, copy it over again or the shell keeps completing against the old version:
+
+  ```bash
+  sudo cp runpod-session-completion.bash /etc/bash_completion.d/
+  ```
 - `etc/` — reference copies of the deployed system files: `runpod-proxy-set` (root helper), `runpod-proxy.template` (nginx server block), `runpod.conf` (proxy state). Edit here, then redeploy with the commands in the README.
 
 ## Conventions
