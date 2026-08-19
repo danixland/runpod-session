@@ -10,13 +10,34 @@ _runpod_session_models() {
     echo "$warmup"
 }
 
+_runpod_session_pods() {
+    # Pod ids straight from the API; needs jq and a configured key. Silent on
+    # any failure so completion never blocks the prompt.
+    local cfg="$HOME/.config/runpod-session/config"
+    [[ -f "$cfg" ]] || return
+    command -v jq >/dev/null 2>&1 || return
+    local key
+    key=$(bash -c "source '$cfg' 2>/dev/null; echo \${RUNPOD_API_KEY:-}")
+    [[ -n "$key" ]] || return
+    curl -s --ipv4 --max-time 4 -X POST "https://api.runpod.io/graphql" \
+        -H "Content-Type: application/json" -H "Authorization: Bearer $key" \
+        -d '{"query":"{ myself { pods { id name } } }"}' 2>/dev/null \
+        | jq -r '.data.myself.pods[]? | select(.name | test("ollama";"i")) | .id' 2>/dev/null
+}
+
 _runpod_session() {
     local cur prev words cword
     _init_completion || return
 
-    local all_opts="--model --all-models --gpu-type --max-price --new --stop --yes --status --help"
+    local all_opts="--model --all-models --gpu-type --max-price --new --stop --terminate --yes --status --help"
 
     case "$prev" in
+        --terminate)
+            local pods
+            pods=$(_runpod_session_pods)
+            COMPREPLY=( $(compgen -W "$pods" -- "$cur") )
+            return
+            ;;
         --model)
             local models
             models=$(_runpod_session_models)

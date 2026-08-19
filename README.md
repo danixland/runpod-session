@@ -220,6 +220,23 @@ Queries RunPod live and shows:
   upstream isn't the pod above, it says `stale` and tells you to re-run.
 - Last session record (start time, model, URL)
 
+### Delete a pod, keeping your models
+
+```bash
+runpod-session --terminate <pod-id>
+```
+
+Permanently deletes one pod. The **network volume is not touched**: it is a
+separate RunPod resource, and `podTerminate` takes only a pod id, so your
+models stay put and the next pod mounts them again.
+
+Requires typing the pod id back to confirm, or `--yes` to skip that. Use
+`--status` to see the ids. Tab completion fills them in.
+
+Use this to clean up stopped pods you no longer want. A stopped pod costs
+nothing per hour for the GPU, but the volume keeps accruing storage
+(~$0.002/hr) whether or not any pod exists.
+
 ### Stop the running pod
 
 ```bash
@@ -283,5 +300,9 @@ runpod-session --stop --yes
   RunPod dashboard or the script won't find it
 - If a repoint fails, the helper rolls back both the rendered nginx config and
   `UPSTREAM` in `/etc/runpod.conf`, so the two never disagree
-- `--stop` preserves the pod and volume (resumable later); terminating a pod
-  via `D` in the restart prompt permanently deletes it but leaves the volume intact
+- `--stop` preserves the pod and volume (resumable later); `--terminate`, or
+  `D` in the restart prompt, permanently deletes the pod but leaves the volume
+  intact
+- If several pods match "ollama", `--status` lists them all and a session start
+  says which one it picked (running pods are preferred). Delete the extras with
+  `--terminate`

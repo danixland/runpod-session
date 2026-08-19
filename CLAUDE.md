@@ -21,13 +21,13 @@ shellcheck runpod-session.sh       # lint (install shellcheck if missing)
 ./runpod-session.sh --status       # read-only; safe to run anytime
 ```
 
-`--status` and `--stop` are the only subcommands that won't create pods, and the only ones that never invoke `sudo`. `--yes` / `-y` skips confirmation prompts (used with `--stop` in non-interactive scripts).
+`--status`, `--stop` and `--terminate` are the only subcommands that won't create pods, and the only ones that never invoke `sudo`. `--terminate <pod-id>` deletes one pod and requires typing the id back (or `--yes`); it never touches the network volume, since `podTerminate` takes only a pod id. `--yes` / `-y` skips confirmation prompts (used with `--stop` in non-interactive scripts).
 
 ## Architecture
 
 All logic lives in `runpod-session.sh`. Execution flow in `main()`:
 
-1. **Pod discovery** — `get_pods()` → `find_ollama_pod()`: finds any pod whose name contains "ollama" (case-insensitive). Pod identity is name-based, not ID-based.
+1. **Pod discovery** — `get_pods()` → `find_ollama_pods()` returns every matching pod as a JSON array, sorted running-first; `find_ollama_pod()` wraps it for callers that want just the best one. Matching is on the name containing "ollama" (case-insensitive), so identity is name-based, not ID-based. When more than one matches, `--status` lists them and `main()` says which it chose rather than silently taking `[0]`.
 2. **Pod lifecycle** — `restart_pod` / `terminate_pod` / `create_pod`: all go through `gql()` which wraps every GraphQL call with auth and error handling.
 3. **GPU selection** — `get_gpu_candidates()`: queries all GPU types, filters to secure cloud + price ceiling, sorts by price, bubbles preferred GPU to front. Caller iterates and calls `create_pod` until one succeeds (SUPPLY_CONSTRAINT → try next).
 4. **Readiness poll** — `wait_for_pod()`: polls `/api/tags` every `POLL_INTERVAL` seconds up to `STARTUP_TIMEOUT`.

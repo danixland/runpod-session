@@ -11,7 +11,8 @@
 #   --gpu-type 'NAME'    Preferred GPU display name (partial match, case-insensitive)
 #   --max-price PRICE    Max $/hr ceiling (default: MAX_PRICE_PER_HR in config)
 #   --new                Force creation of a new pod (skip restart logic)
-#   --stop               Stop the current running pod
+#   --stop               Stop the current running pod (resumable, keeps volume)
+#   --terminate POD_ID   Permanently delete one pod; network volume is untouched
 #   --yes                Skip confirmation prompts (for use in scripts)
 #   --status             Show current session state and reachability
 #   --help               Show this help
@@ -114,6 +115,7 @@ OPT_MAX_PRICE="${MAX_PRICE_PER_HR}"
 OPT_FORCE_NEW=0
 OPT_STOP=0
 OPT_STATUS=0
+OPT_TERMINATE=""
 OPT_YES=0
 
 while [[ $# -gt 0 ]]; do
@@ -126,6 +128,8 @@ while [[ $# -gt 0 ]]; do
         --stop)        OPT_STOP=1;          shift   ;;
         --yes|-y)      OPT_YES=1;           shift   ;;
         --status)      OPT_STATUS=1;        shift   ;;
+        --terminate)   [[ -n "${2:-}" ]] || die "--terminate needs a pod id (see --status)"
+                       OPT_TERMINATE="$2"; shift 2 ;;
         --help|-h)     sed -n '2,18p' "$0"; exit 0  ;;
         *) die "Unknown option: $1  (use --help)" ;;
     esac
@@ -153,12 +157,21 @@ get_pods() {
     gql '{"query":"{ myself { pods { id name desiredStatus costPerHr runtime { uptimeInSeconds } machine { gpuDisplayName } } } }"}'
 }
 
+find_ollama_pods() {
+    # Returns a JSON array of every pod matching "ollama" in its name, running
+    # ones first so [0] is the sensible default when several exist.
+    echo "$1" | jq -c '
+        [ .data.myself.pods[]? | select(.name | test("ollama"; "i")) ]
+        | sort_by(if .desiredStatus == "RUNNING" then 0 else 1 end)
+    ' 2>/dev/null || echo '[]'
+}
+
 find_ollama_pod() {
-    # Returns compact JSON of the first pod matching "ollama" in its name, or empty string
-    local result
-    result=$(echo "$1" | jq -c \
-        '.data.myself.pods[] | select(.name | test("ollama"; "i"))' 2>/dev/null | head -1)
-    echo "$result"
+    # Single best pod (running preferred), or empty string. Kept for callers
+    # that only ever act on one pod.
+    local pods
+    pods=$(find_ollama_pods "$1")
+    echo "$pods" | jq -c '.[0] // empty' 2>/dev/null
 }
 
 # ─── --status subcommand ──────────────────────────────────────────────────────
@@ -204,9 +217,11 @@ cmd_status() {
     echo ""
 
     # ── Live pod data from API ────────────────────────────────────────────────
-    local pods_json pod_json
+    local pods_json all_pods pod_json pod_count
     pods_json=$(get_pods)
-    pod_json=$(find_ollama_pod "$pods_json")
+    all_pods=$(find_ollama_pods "$pods_json")
+    pod_count=$(echo "$all_pods" | jq 'length')
+    pod_json=$(echo "$all_pods" | jq -c '.[0] // empty')
 
     if [[ -n "$pod_json" ]]; then
         local pod_id status gpu cost_hr uptime_sec cost_so_far
@@ -263,6 +278,15 @@ cmd_status() {
         fi
 
         show_proxy_status "$pod_id"
+
+        if [[ "$pod_count" -gt 1 ]]; then
+            echo ""
+            echo -e "  ${BOLD}Other pods:${RESET}"
+            echo "$all_pods" | jq -r '.[1:][] |
+                "  \(.id)  \(.desiredStatus)  $\(.costPerHr // 0)/hr  \(.machine.gpuDisplayName // "?")  \(.name)"'
+            echo -e "  ${CYAN}Stopped pods keep the network volume and cost ~\$0.002/hr storage.${RESET}"
+            echo -e "  ${CYAN}Delete one with: runpod-session --terminate <pod-id>${RESET}"
+        fi
     else
         echo -e "  ${YELLOW}No Ollama pod found in your account.${RESET}"
         echo ""
@@ -521,10 +545,66 @@ save_state() {
         > "$SESSION_STATE"
 }
 
+# ─── --terminate subcommand ───────────────────────────────────────────────────
+#
+# Permanently deletes ONE pod by id. The network volume is a separate resource
+# and is never touched: podTerminate takes only a podId, so models on the
+# volume survive and a future pod can mount it again.
+#
+cmd_terminate() {
+    local target="$1"
+
+    local pods_json all_pods pod_json
+    pods_json=$(get_pods)
+    all_pods=$(find_ollama_pods "$pods_json")
+    pod_json=$(echo "$all_pods" | jq -c --arg id "$target" '.[] | select(.id == $id)')
+
+    [[ -z "$pod_json" ]] && die "No Ollama pod with id '$target' in your account. Run --status to list them."
+
+    local name status gpu
+    name=$(echo   "$pod_json" | jq -r '.name')
+    status=$(echo "$pod_json" | jq -r '.desiredStatus')
+    gpu=$(echo    "$pod_json" | jq -r '.machine.gpuDisplayName // "?"')
+
+    echo ""
+    echo -e "  Pod:    ${BOLD}${target}${RESET}  ${name}"
+    echo -e "  Status: ${status}   GPU: ${gpu}"
+    echo ""
+    if [[ "$status" == "RUNNING" ]]; then
+        warn "This pod is RUNNING. Terminating destroys it immediately."
+    fi
+    echo -e "  ${BOLD}This permanently deletes the pod.${RESET}"
+    echo -e "  The network volume '${NETWORK_VOLUME_NAME}' and your models are NOT affected."
+    echo ""
+
+    if [[ $OPT_YES -eq 0 ]]; then
+        echo -n "  Type the pod id to confirm: "
+        read -r confirm
+        [[ "$confirm" != "$target" ]] && { log "Aborted."; exit 0; }
+    fi
+
+    terminate_pod "$target"
+
+    # If the proxy still points at the pod we just deleted, say so: nothing
+    # else will notice until the next session start.
+    if [[ -r "$PROXY_CONF" ]]; then
+        local upstream
+        upstream=$(grep '^UPSTREAM=' "$PROXY_CONF" | tail -n1 | cut -d'"' -f2)
+        [[ "$upstream" == "${target}-11434."* ]] && \
+            warn "The local proxy still points at this pod. Start a session to repoint it."
+    fi
+
+    # Drop stale session state for this pod.
+    if [[ -f "$SESSION_STATE" ]] && [[ "$(jq -r '.pod_id' "$SESSION_STATE" 2>/dev/null)" == "$target" ]]; then
+        rm -f "$SESSION_STATE"
+    fi
+}
+
 # ─── Main ─────────────────────────────────────────────────────────────────────
 main() {
     [[ $OPT_STATUS -eq 1 ]] && { cmd_status; exit 0; }
     [[ $OPT_STOP   -eq 1 ]] && { cmd_stop;   exit 0; }
+    [[ -n "$OPT_TERMINATE" ]] && { cmd_terminate "$OPT_TERMINATE"; exit 0; }
 
     echo -e "${BOLD}runpod-session${RESET} — Ollama on RunPod → opencode"
     echo ""
@@ -537,7 +617,20 @@ main() {
         log "Checking for existing Ollama pods ..."
         local pods_json pod_json
         pods_json=$(get_pods)
-        pod_json=$(find_ollama_pod "$pods_json")
+        local _all_pods _n
+        _all_pods=$(find_ollama_pods "$pods_json")
+        _n=$(echo "$_all_pods" | jq 'length')
+        pod_json=$(echo "$_all_pods" | jq -c '.[0] // empty')
+
+        # Several matching pods: say so rather than silently taking one. The
+        # list is sorted running-first, so [0] is the sane default.
+        if [[ "$_n" -gt 1 ]]; then
+            warn "${_n} pods match \"ollama\":"
+            echo "$_all_pods" | jq -r '.[] |
+                "    \(.id)  \(.desiredStatus)  $\(.costPerHr // 0)/hr  \(.name)"' >&2
+            log "Using $(echo "$pod_json" | jq -r '.id') (running pods first)."
+            log "Delete an unwanted one with: runpod-session --terminate <pod-id>"
+        fi
 
         if [[ -n "$pod_json" ]]; then
             pod_id=$(echo "$pod_json" | jq -r '.id')
